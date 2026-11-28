@@ -1,7 +1,6 @@
 package de.elite12.musikbot.clientv2.player;
 
 import com.google.gson.JsonArray;
-import com.neovisionaries.i18n.CountryCode;
 import de.elite12.musikbot.clientv2.core.Clientv2ServiceProperties;
 import de.elite12.musikbot.clientv2.events.SongFinishedEvent;
 import de.elite12.musikbot.shared.SongTypes;
@@ -19,7 +18,9 @@ import org.springframework.scheduling.TaskScheduler;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import se.michaelthelin.spotify.SpotifyApi;
+import se.michaelthelin.spotify.enums.CountryCode;
 import se.michaelthelin.spotify.exceptions.SpotifyWebApiException;
+import se.michaelthelin.spotify.exceptions.detailed.ForbiddenException;
 import se.michaelthelin.spotify.model_objects.credentials.AuthorizationCodeCredentials;
 import se.michaelthelin.spotify.model_objects.miscellaneous.CurrentlyPlayingContext;
 import se.michaelthelin.spotify.model_objects.miscellaneous.Device;
@@ -29,6 +30,7 @@ import se.michaelthelin.spotify.requests.authorization.authorization_code.Author
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ScheduledFuture;
 
@@ -74,7 +76,7 @@ public class SpotifyPlayer implements Player, HealthIndicator {
         try {
             this.refreshToken();
 
-            CurrentlyPlayingContext currentlyPlayingContext = this.spotifyApi.getInformationAboutUsersCurrentPlayback().build().execute();
+            CurrentlyPlayingContext currentlyPlayingContext = this.spotifyApi.getPlaybackState().build().execute();
 
             if(currentlyPlayingContext != null) {
                 if(currentlyPlayingContext.getIs_playing()) this.stop();
@@ -124,16 +126,14 @@ public class SpotifyPlayer implements Player, HealthIndicator {
     public void play(SongDTO song) {
         logger.info(String.format("Play: %s", song.toString()));
         try {
-            Track track = this.spotifyApi.getTrack(song.getId()).market(CountryCode.DE).build().execute();
+            Track track = this.spotifyApi.getTrack(song.getId()).market(se.michaelthelin.spotify.enums.CountryCode.DE).build().execute();
 
             if (!track.getIsPlayable()) {
                 throw new SpotifyWebApiException("Provided Track is not playable");
             }
 
-            JsonArray jsonArray = new JsonArray(1);
-            jsonArray.add("spotify:track:" + song.getId());
-            this.spotifyApi.setVolumeForUsersPlayback(100).device_id(this.deviceId).build().execute();
-            this.spotifyApi.startResumeUsersPlayback().device_id(this.deviceId).uris(jsonArray).build().execute();
+            this.spotifyApi.setPlaybackVolume(100).device_id(this.deviceId).build().execute();
+            this.spotifyApi.startResumePlayback().device_id(this.deviceId).uris(List.of("spotify:track:" + song.getId())).build().execute();
 
             this.cancelTimer();
             logger.debug(String.format("Song Duration: %dms", track.getDurationMs()));
@@ -141,7 +141,12 @@ public class SpotifyPlayer implements Player, HealthIndicator {
             logger.debug(String.format("End Time: %s", this.endtime.toString()));
             this.startTimer();
             this.paused = false;
-        } catch (IOException | SpotifyWebApiException | ParseException e) {
+        } catch (ForbiddenException e) {
+            logger.error("Error starting spotify playback: %s".formatted(e.getReason()), e);
+            this.cancelTimer();
+            this.applicationEventPublisher.publishEvent(new SongFinishedEvent(this));
+        }
+        catch (IOException | SpotifyWebApiException | ParseException e) {
             logger.error("Error starting spotify playback", e);
             this.cancelTimer();
             this.applicationEventPublisher.publishEvent(new SongFinishedEvent(this));
@@ -155,7 +160,7 @@ public class SpotifyPlayer implements Player, HealthIndicator {
         try {
             if(this.timer != null) {
                 this.cancelTimer();
-                this.spotifyApi.pauseUsersPlayback().build().execute();
+                this.spotifyApi.pausePlayback().build().execute();
             }
         } catch (IOException | SpotifyWebApiException | ParseException e) {
             logger.error("Error stopping spotify playback" ,e);
@@ -167,12 +172,12 @@ public class SpotifyPlayer implements Player, HealthIndicator {
         logger.info("Pause");
         try {
             if(!this.paused) {
-                this.spotifyApi.pauseUsersPlayback().build().execute();
+                this.spotifyApi.pausePlayback().build().execute();
                 this.cancelTimer();
                 this.remaining = Duration.between(Instant.now(),this.endtime);
             }
             else {
-                this.spotifyApi.startResumeUsersPlayback().device_id(this.deviceId).build().execute();
+                this.spotifyApi.startResumePlayback().device_id(this.deviceId).build().execute();
                 this.endtime=Instant.now().plus(this.remaining);
                 this.startTimer();
             }
@@ -210,7 +215,7 @@ public class SpotifyPlayer implements Player, HealthIndicator {
     @Scheduled(fixedRate = 60000)
     public void updateSpotifyDevice() {
         try {
-            Device[] devices = this.spotifyApi.getUsersAvailableDevices().build().execute();
+            Device[] devices = this.spotifyApi.getAvailableDevices().build().execute();
             boolean found = false;
             for (Device d : devices) {
                 if (d.getName().equalsIgnoreCase(properties.getSpotifyDeviceName())) {
